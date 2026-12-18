@@ -95,7 +95,7 @@ small.d{color:var(--dim);display:block;margin-top:6px;font-size:12.5px}
   <div class="card">
    <h2>Your alias</h2>
    <div class="row"><input id="alias" type="text" maxlength="20" autocomplete="off" placeholder="Your alias"><button class="btn ghost" id="reroll" title="New random alias">🎲</button></div>
-   <small class="d">Anyone in the space can see this name. It isn't tied to who you are.</small>
+   <small class="d">Only you see this name. Others never see it.</small>
   </div>
 
   <div class="card">
@@ -329,7 +329,7 @@ const makeClient=(net,code,cb,name)=>net==='M'?makeMqClient(code,cb,name):net===
    ============================================================ */
 let NET=null,S=null,V=null;
 
-function sys(text){if(!S)return;const ch=S.ch[0];if(!ch)return;addMsg(ch.id,{sys:true,t:text});}
+function sys(text){/* activity notices disabled for privacy */}
 function addMsg(chId,m){
   m.id=S.nextMsg++;m.ts=Date.now();
   /* join/leave notices are live-only: never stored, so history can't reveal who joined first (the host) */
@@ -341,10 +341,12 @@ function hAll(m,except){if(!S)return;for(const p in S.mem){if(S.mem[p].on&&p!==e
 function stateFor(pid){
   const me=S.mem[pid];
   return{t:'state',space:S.name,slow:S.slow,channels:S.ch,
-    members:Object.values(S.mem).map(x=>({mid:x.mid,alias:x.alias,on:x.on,muted:x.muted})),  /* no host flag: the host is not revealed */
+    online:Object.values(S.mem).filter(x=>x.on).length,  /* count only: no names, no host flag */
     you:{mid:me.mid,alias:me.alias,host:!!me.host,muted:me.muted}};
 }
 function hSyncAll(){if(!S)return;for(const p in S.mem){if(S.mem[p].on)hSend(p,stateFor(p));}}
+function hLast(){let x=0;for(const c in S.msgs)for(const y of S.msgs[c])if(y.id>x)x=y.id;return x;}
+function needSync(){if(!NET||NET.role!=='client')return;const n=Date.now();if(n-(V.syncAt||0)<1500)return;V.syncAt=n;NET.t.send({t:'sync'});}
 function hSendHist(pid){S.ch.forEach(c=>hSend(pid,{t:'hist',ch:c.id,msgs:S.msgs[c.id]||[]}));}
 function newMid(){let id;do{id=Math.random().toString(36).slice(2,8);}while(Object.values(S.mem).some(x=>x.mid===id));return id;}
 function uniqueAlias(a,pid){
@@ -379,11 +381,10 @@ function hHandle(pid,m){
   mem.last=now;
   if(!mem.on){mem.on=true;hSyncAll();}
   switch(m.t){
-    case 'ping':hSend(pid,{t:'pong',ts:m.ts});break;
+    case 'ping':hSend(pid,{t:'pong',ts:m.ts,last:hLast()});break;
     case 'sync':hSend(pid,stateFor(pid));hSendHist(pid);break;
     case 'leave':hDrop(pid,true);break;
-    case 'typing':{if(S.ch.some(c=>c.id===m.ch))hAll({t:'typing',ch:m.ch,a:mem.alias},pid);break;}
-    case 'rename':{
+        case 'rename':{
       const want=cleanAlias(m.name);if(!want||want.toLowerCase()===mem.alias.toLowerCase())break;
       const u=uniqueAlias(want,pid);if(u.toLowerCase()!==want.toLowerCase()){hSend(pid,{t:'err',msg:'That alias is taken.'});break;}
       sys(`${mem.alias} is now ${u}`);mem.alias=u;hSyncAll();break;}
@@ -395,7 +396,7 @@ function hHandle(pid,m){
       const gap=pid===myPid?0:Math.max(500,S.slow*1000);
       if(now-mem.lastSay<gap){hSend(pid,{t:'err',msg:S.slow?`Slow mode: wait ${S.slow}s between messages.`:'Slow down a little.'});break;}
       mem.lastSay=now;mem.lastCid=m.cid||'';
-      addMsg(ch.id,{a:mem.alias,m:mem.mid,t:text});break;}
+      addMsg(ch.id,{m:mem.mid,t:text});break;}
     default:if(pid===myPid)hAdmin(m);
   }
 }
@@ -431,7 +432,7 @@ function hWatch(){
    CLIENT VIEW (also used by the host for its own screen)
    V = {space,channels,members,you,slow,cur,msgs:{},seen:{},unread:{},typing:{}}
    ============================================================ */
-function newView(){return{space:'',channels:[],members:[],you:null,slow:0,cur:null,msgs:{},seen:{},unread:{},typing:{}};}
+function newView(){return{space:'',channels:[],online:0,you:null,slow:0,cur:null,msgs:{},seen:{},unread:{},typing:{}};}
 const CL={
   onMsg(m){if(!m)return;if(NET)NET.lastMsg=Date.now();cRecv(m);},
   onLost(){if(NET&&NET.role==='client')endSession('Connection lost','You lost contact with the host. You can try to rejoin.',true);}
@@ -444,9 +445,9 @@ function cRecv(m){
   if(!V||!m)return;
   switch(m.t){
     case 'resync':if(NET&&NET.role==='client'){NET.t.send({t:'join',name:NET.name});NET.t.send({t:'sync'});}break;
-    case 'pong':if(NET){NET.rtt=Date.now()-Number(m.ts);updateConn();}break;
+    case 'pong':if(NET){NET.rtt=Date.now()-Number(m.ts);updateConn();if(typeof m.last==='number'&&m.last>(V.maxId||0))needSync();}break;
     case 'state':{
-      V.space=m.space;V.channels=m.channels;V.members=m.members;V.you=m.you;V.slow=m.slow||0;
+      V.space=m.space;V.channels=m.channels;V.online=m.online||0;V.you=m.you;V.slow=m.slow||0;
       if(!V.channels.some(c=>c.id===V.cur))V.cur=V.channels[0]&&V.channels[0].id;
       renderAll();break;}
     case 'hist':{
@@ -454,6 +455,7 @@ function cRecv(m){
       const keep=(V.msgs[m.ch]||[]).filter(x=>x.sys&&!a.some(y=>y.id===x.id));  /* keep live-only notices across a resync */
       if(keep.length)a=a.concat(keep).sort((p,q)=>p.id-q.id);
       V.msgs[m.ch]=a;
+      V.maxId=Math.max(V.maxId||0,a.reduce((x,y)=>Math.max(x,y.id),0));
       const mx=a.reduce((x,y)=>Math.max(x,y.id),0);
       if(V.seen[m.ch]===undefined)V.seen[m.ch]=mx;
       V.unread[m.ch]=m.ch===V.cur&&!document.hidden?0:a.filter(x=>!x.sys&&x.id>V.seen[m.ch]&&!(V.you&&x.m===V.you.mid)).length;
@@ -462,6 +464,8 @@ function cRecv(m){
     case 'msg':{
       const a=V.msgs[m.ch]||(V.msgs[m.ch]=[]);
       if(a.some(x=>x.id===m.m.id))break;
+      if(V.maxId&&m.m.id>V.maxId+1)needSync();
+      V.maxId=Math.max(V.maxId||0,m.m.id);
       a.push(m.m);if(a.length>MAX_HIST)a.shift();
       const mine=V.you&&m.m.m===V.you.mid;
       const viewing=m.ch===V.cur&&!document.hidden;
@@ -473,8 +477,7 @@ function cRecv(m){
       }
       if(m.ch===V.cur){delete V.typing[m.m.a];renderMsgs(mine);}
       renderChips();updateTitle();break;}
-    case 'typing':V.typing[m.a]=Date.now();if(m.ch===V.cur)renderTyping();break;
-    case 'err':toast(m.msg||'Error');if(m.fatal)endSession('Cannot join',m.msg||'',false);break;
+        case 'err':toast(m.msg||'Error');if(m.fatal)endSession('Cannot join',m.msg||'',false);break;
     case 'kicked':endSession('Removed','The host removed you from this space.',false);break;
     case 'bye':endSession('Space ended','The host closed the space.',false);break;
   }
@@ -491,7 +494,7 @@ function sfx(k){if(!sfxOn)return;if(k==='ping'){tone(880,0,.1);tone(1175,.1,.16)
 function toast(t){const e=$('toast');e.textContent=t;e.classList.remove('hidden');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.add('hidden'),2600);}
 function notifyMsg(ch,m){
   try{if(!('Notification' in window)||Notification.permission!=='granted')return;
-    const c=V.channels.find(x=>x.id===ch);new Notification('#'+(c?c.name:'')+' · '+m.a,{body:m.t.slice(0,120),tag:'hd-'+ch});}catch(e){}
+    const c=V.channels.find(x=>x.id===ch);new Notification('#'+(c?c.name:'')+' · New message',{body:m.t.slice(0,120),tag:'hd-'+ch});}catch(e){}
 }
 function updateTitle(){const n=Object.values(V?V.unread:{}).reduce((a,b)=>a+b,0);document.title=(n?`(${n}) `:'')+'Huddle'+(V&&V.space?' — '+V.space:'');}
 function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e;}
@@ -500,7 +503,7 @@ function fmtTime(ts){const d=new Date(ts);return String(d.getHours()).padStart(2
 function renderAll(){
   if(!V||!V.you)return;
   $('spaceName').textContent=V.space||'Space';
-  const on=V.members.filter(m=>m.on).length;
+  const on=V.online||0;
   $('spaceSub').textContent=`Code ${NET.code} · ${on} online`;
   renderChips();renderMsgs();renderTyping();updateTitle();
   if(!$('shade').classList.contains('hidden')&&sheetRefresh)sheetRefresh();
@@ -528,9 +531,8 @@ function renderMsgs(force){
   a.forEach(m=>{
     if(m.sys){box.append(el('div','sys',m.t));prev=null;return;}
     const mine=V.you&&m.m===V.you.mid;
-    const cont=prev&&prev.m===m.m&&prev.a===m.a&&m.ts-prev.ts<120000;
+    const cont=prev&&prev.m===m.m&&m.ts-prev.ts<120000;
     const d=el('div','m'+(mine?' me':'')+(cont?' cont':''));
-    if(!mine&&!cont){const n=el('span','a',m.a);n.style.color=`hsl(${hue(m.a)} 70% 68%)`;d.append(n);}
     d.append(el('span','ts',fmtTime(m.ts)),el('span','t',m.t));
     box.append(d);prev=m;
   });
@@ -551,19 +553,8 @@ $('shade').addEventListener('click',e=>{if(e.target===$('shade'))closeSheet();})
 
 function showMembers(){
   openSheet(s=>{
-    const on=V.members.filter(m=>m.on),off=V.members.filter(m=>!m.on);
-    s.append(el('h3',null,`Who's here (${on.length})`));
-    [...on,...off].forEach(m=>{
-      const r=el('div','li'+(m.on?'':' off'));r.append(el('span','dot'+(m.on?'':' off')));
-      const me=V.you&&m.mid===V.you.mid;
-      const n=el('span','n',m.alias+(me?' (you)':'')+(m.muted?' · muted':''));n.style.color=m.on?`hsl(${hue(m.alias)} 70% 70%)`:'';r.append(n);
-      if(V.you.host&&!me){
-        const mu=el('button','btn ghost sm',m.muted?'Unmute':'Mute');mu.onclick=()=>cSend({t:'mute',mid:m.mid});
-        const ki=el('button','btn bad sm','Remove');ki.onclick=()=>{if(confirm(`Remove ${m.alias} from the space?`))cSend({t:'kick',mid:m.mid});};
-        r.append(mu,ki);
-      }
-      s.append(r);
-    });
+    s.append(el('h3',null,`${V.online||0} online`));
+    s.append(el('small','d','Names are not shown in this space.'));
   });
 }
 function inviteText(){return `Join my Huddle chat\nCode: ${NET.code}`+(/^https?:/.test(location.protocol)?`\n${location.origin+location.pathname}#${NET.code}`:'');}
@@ -609,7 +600,7 @@ let lastTyping=0;
 function autoGrow(){const i=$('inp');i.style.height='44px';i.style.height=Math.min(120,i.scrollHeight+2)+'px';}
 $('send').onclick=doSend;
 $('send').addEventListener('mousedown',e=>e.preventDefault());
-$('inp').addEventListener('input',()=>{autoGrow();const now=Date.now();if($('inp').value&&now-lastTyping>2500&&V&&V.cur){lastTyping=now;cSend({t:'typing',ch:V.cur});}});
+$('inp').addEventListener('input',()=>{autoGrow();const now=Date.now();});
 $('inp').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();doSend();}});
 
 /* ---- connection bar / lifecycle ---- */
